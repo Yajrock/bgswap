@@ -2,8 +2,8 @@
 
    1. App files: always ask the network first (so every update reaches the phone on the next
       launch), and fall back to the saved copy when offline or the connection is very slow.
-   2. AI engine + model: saved after the first download and reused from then on (their URLs
-      never change), so it works offline and starts instantly.
+   2. AI engines + models (the main one, and the small arms & hands helper): saved after the first
+      download and reused from then on (their URLs never change), so it works offline and starts instantly.
    3. Adds the headers that let the AI use several CPU cores (GitHub Pages can't send them).
 
    Keep ENGINE_CACHE in sync with index.html. */
@@ -11,7 +11,7 @@
 const SHELL_CACHE = 'bgswap-shell-v2';
 const ENGINE_CACHE = 'bgswap-engine-imgly-1.7.0';
 const SHELL_FILES = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png'];
-const ENGINE_HOSTS = new Set(['cdn.jsdelivr.net', 'staticimgly.com']);
+const ENGINE_HOSTS = new Set(['cdn.jsdelivr.net', 'staticimgly.com', 'huggingface.co']);   // huggingface.co: the arms & hands helper model
 const SLOW_NETWORK_MS = 4000;
 
 self.addEventListener('install', (event) => {
