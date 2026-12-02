@@ -297,16 +297,11 @@
 // ===================================================================================
 //  Constants
 // ===================================================================================
-const APP_VERSION = '2026.11.23';
+const APP_VERSION = '2026.10.28';
 const ENGINE_LIB_URL = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
 const ENGINE_RESOURCES_URL = 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/resources.json';
 const ENGINE_MODEL = 'isnet';                  // full-precision model: best cut-out quality
 const ENGINE_CACHE = 'bgswap-engine-imgly-1.7.0'; // must match sw.js
-// Second, small AI (MODNet, ~26 MB) that finds the whole person incl. arms and hands. See restoreMissingParts().
-const MATTE_LIB_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
-const MATTE_MODEL = 'Xenova/modnet';
-const MATTE_MODEL_URL = 'https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx';
-const MATTE_SIZE = 512;                        // the size this model is trained for (larger measured worse)
 const ENGINE_IDLE_MS = 120000;                 // free the AI's memory after 2 idle minutes
 const MAX_PHOTO_DIM = 1600;                    // input photos are scaled down to this (long side)
 const MAX_THREADS = 4;                         // measured sweet spot: more threads is not faster
@@ -416,7 +411,6 @@ const enhanceTools = $('enhanceTools');
 // This function's source is sent to a Web Worker. It must not use anything from the page.
 function engineWorkerMain(config){
   let libPromise = null;
-  let matteModelPromise = null;
   const loadLib = (threads) => {
     if (!libPromise){
       if (threads > 0){
@@ -426,79 +420,15 @@ function engineWorkerMain(config){
     }
     return libPromise;
   };
-
-  // The optional second AI. Any problem here is reported back as a note and never fails the photo.
-  const loadMatteModel = (threads, onProgress) => {
-    if (!matteModelPromise){
-      matteModelPromise = import(config.matteLib).then(async (tf) => {
-        tf.env.allowLocalModels = false;
-        tf.env.useBrowserCache = false;               // the app's service worker already keeps these files
-        if (threads > 1) tf.env.backends.onnx.wasm.numThreads = threads;
-        const model = await tf.AutoModel.from_pretrained(config.matteModel, { dtype: 'fp32', progress_callback: onProgress });
-        return { tf, model };
-      });
-      matteModelPromise.catch(() => { matteModelPromise = null; });
-    }
-    return matteModelPromise;
-  };
-
-  async function runMatte(file, threads, report){
-    // On a bad connection the download can stall. This AI is optional, so give up instead of holding up the batch.
-    const stall = { last: Date.now() };
-    const onModelProgress = (p) => {
-      stall.last = Date.now();
-      if (p && p.status === 'progress' && /\.onnx$/.test(p.file || '')){
-        report('matte-download', p.loaded, p.total);
-        // Once the model is down, the engine files and start-up that follow aren't reported: allow them more time.
-        if (p.total && p.loaded >= p.total) stall.last = Date.now() + 120000;
-      }
-    };
-    const loading = loadMatteModel(threads, onModelProgress);
-    const { tf, model } = await new Promise((resolve, reject) => {
-      const timer = setInterval(() => {
-        if (Date.now() - stall.last > 25000){ clearInterval(timer); reject(new Error('download stalled')); }
-      }, 2000);
-      loading.then((v) => { clearInterval(timer); resolve(v); }, (err) => { clearInterval(timer); reject(err); });
-    });
-
-    report('matte-run', 0, 1);
-    const bmp = await createImageBitmap(file);
-    const scale = config.matteSize / Math.min(bmp.width, bmp.height);
-    const w = Math.max(32, Math.round(bmp.width * scale / 32) * 32);     // the model wants multiples of 32
-    const h = Math.max(32, Math.round(bmp.height * scale / 32) * 32);
-    const canvas = new OffscreenCanvas(w, h);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bmp, 0, 0, w, h);
-    bmp.close();
-    const px = ctx.getImageData(0, 0, w, h).data, n = w * h;
-    const input = new Float32Array(3 * n);
-    for (let i = 0; i < n; i++){
-      input[i] = px[i * 4] / 127.5 - 1;
-      input[n + i] = px[i * 4 + 1] / 127.5 - 1;
-      input[2 * n + i] = px[i * 4 + 2] / 127.5 - 1;
-    }
-    const out = await model({ input: new tf.Tensor('float32', input, [1, 3, h, w]) });
-    const raw = out.output.data, alpha = new Uint8Array(n);
-    for (let i = 0; i < n; i++) alpha[i] = Math.max(0, Math.min(255, Math.round(raw[i] * 255)));
-    return { w, h, data: alpha };
-  }
-
   self.onmessage = async (e) => {
-    const { id, kind, file, model, threads } = e.data;
-    const report = (key, current, total) => self.postMessage({ id, type: 'progress', key, current, total });
-    if (kind === 'matte'){
-      try {
-        const matte = await runMatte(file, threads, report);
-        self.postMessage({ id, type: 'matte', matte }, [matte.data.buffer]);
-      } catch (err) {
-        self.postMessage({ id, type: 'matte-failed', message: String((err && err.message) || err) });
-      }
-      return;
-    }
+    const { id, file, model, threads } = e.data;
     try {
       const lib = await loadLib(threads);
-      const blob = await lib.removeBackground(file, { model, output: { format: 'image/png' }, progress: report });
+      const blob = await lib.removeBackground(file, {
+        model,
+        output: { format: 'image/png' },
+        progress: (key, current, total) => self.postMessage({ id, type: 'progress', key, current, total })
+      });
       self.postMessage({ id, type: 'done', blob });
     } catch (err) {
       libPromise = null; // allow a clean retry (e.g. once the connection is back)
@@ -509,8 +439,7 @@ function engineWorkerMain(config){
 }
 
 function createEngineWorker(){
-  const config = { lib: ENGINE_LIB_URL, matteLib: MATTE_LIB_URL, matteModel: MATTE_MODEL, matteSize: MATTE_SIZE };
-  const source = `(${engineWorkerMain.toString()})(${JSON.stringify(config)});`;
+  const source = `(${engineWorkerMain.toString()})(${JSON.stringify({ lib: ENGINE_LIB_URL })});`;
   const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
   const worker = new Worker(url, { type: 'module' });
   worker.blobUrl = url;
@@ -529,9 +458,6 @@ const engine = {
   workerBroken: false,          // Web Workers unavailable here -> run on the main thread instead
   maxThreads: readThreadSetting(),
   mainLib: null,
-  matteFailed: false,           // the optional second AI didn't work: skip it until the worker restarts
-  matteNote: null,              // why (shown in the ⚙️ panel)
-  matteWorked: false,           // it has worked at least once this session
 
   wantedThreads(){
     if (!window.crossOriginIsolated) return 0;  // without isolation the browser allows one thread anyway
@@ -562,10 +488,6 @@ const engine = {
     if (m.type === 'done'){
       this.scheduleIdle();
       job.resolve(m.blob);
-    } else if (m.type === 'matte' || m.type === 'matte-failed'){
-      // The second AI is optional: its failure is just a note, and the worker (with the main AI loaded) stays.
-      this.scheduleIdle();
-      job.resolve({ matte: m.matte || null, note: m.message || null });
     } else {
       // A failed job leaves the worker in an unknown state, and a failed engine download stays remembered in
       // its module cache -- so discard it; the next attempt starts a fresh worker (e.g. once you're back online).
@@ -581,7 +503,6 @@ const engine = {
 
   dropWorker(){
     clearTimeout(this.idleTimer);
-    this.matteFailed = false;     // a fresh worker gets a fresh try (e.g. once you're back online)
     if (!this.worker) return;
     try { this.worker.terminate(); } catch {}
     try { URL.revokeObjectURL(this.worker.blobUrl); } catch {}
@@ -601,31 +522,8 @@ const engine = {
       catch (err){ err.workerStartFailure = true; reject(err); return; }
       const id = this.nextJob++;
       this.jobs.set(id, { resolve, reject, onProgress });
-      worker.postMessage({ id, kind: 'cutout', file, model: ENGINE_MODEL, threads: this.wantedThreads() });
+      worker.postMessage({ id, file, model: ENGINE_MODEL, threads: this.wantedThreads() });
     });
-  },
-
-  // Asks the second AI where the whole person is. Never throws: on any problem the photo simply goes ahead
-  // with the main AI's result alone.
-  async runMatte(file, onProgress){
-    if (this.workerBroken || this.matteFailed) return null;
-    try {
-      const res = await new Promise((resolve, reject) => {
-        clearTimeout(this.idleTimer);
-        const worker = this.ensureWorker();
-        const id = this.nextJob++;
-        this.jobs.set(id, { resolve, reject, onProgress });
-        worker.postMessage({ id, kind: 'matte', file, threads: this.wantedThreads() });
-      });
-      if (res.matte){ this.matteWorked = true; this.matteNote = null; return res.matte; }
-      this.matteFailed = true;
-      this.matteNote = res.note || 'unknown problem';
-    } catch (err){
-      this.matteFailed = true;
-      this.matteNote = String((err && err.message) || err);
-    }
-    console.warn('[bgswap] arm helper unavailable:', this.matteNote);
-    return null;
   },
 
   async runOnMainThread(file, onProgress){
@@ -635,7 +533,7 @@ const engine = {
     return lib.removeBackground(file, { model: ENGINE_MODEL, output: { format: 'image/png' }, progress: onProgress });
   },
 
-  async runCutout(file, onProgress){
+  async run(file, onProgress){
     if (!this.workerBroken){
       try { return await this.runInWorker(file, onProgress); }
       catch (err){
@@ -657,13 +555,6 @@ const engine = {
       }
     }
     return this.runOnMainThread(file, onProgress);
-  },
-
-  // The cut-out from the main AI, plus (when it's available) the second AI's view of where the person is.
-  async run(file, onProgress){
-    const blob = await this.runCutout(file, onProgress);
-    const matte = await this.runMatte(file, onProgress);
-    return { blob, matte };
   }
 };
 
@@ -671,12 +562,6 @@ async function engineIsSaved(){
   try {
     if (!('caches' in window)) return false;
     return !!(await (await caches.open(ENGINE_CACHE)).match(ENGINE_RESOURCES_URL));
-  } catch { return false; }
-}
-async function matteIsSaved(){
-  try {
-    if (!('caches' in window)) return false;
-    return !!(await (await caches.open(ENGINE_CACHE)).match(MATTE_MODEL_URL));
   } catch { return false; }
 }
 
@@ -981,9 +866,6 @@ async function runQueue(){
   progressWrap.classList.add('show');
   updateRunButton();
   const saved = await engineIsSaved();
-  const matteSaved = await matteIsSaved();
-  engine.matteFailed = false;      // every batch gives the arms & hands helper a fresh try
-  let matteWarned = false;
 
   let done = 0, consecutiveFailures = 0;
   const failed = [];
@@ -999,13 +881,7 @@ async function runQueue(){
 
     const fetchParts = {};
     const onProgress = (key, current, size) => {
-      if (key === 'matte-download'){
-        const pct = size ? Math.round((current / size) * 100) : 0;
-        setProgress(base + span * 0.88, matteSaved ? `${label} · loading the arms & hands helper…`
-                                                   : `${label} · downloading the arms & hands helper (one time, ~30 MB)… ${pct}%`);
-      } else if (key === 'matte-run'){
-        setProgress(base + span * 0.88, `${label} · checking arms & hands…`);
-      } else if (String(key).startsWith('fetch')){
+      if (String(key).startsWith('fetch')){
         fetchParts[key] = { current, size };
         let c = 0, s = 0;
         for (const k in fetchParts){ c += fetchParts[k].current; s += fetchParts[k].size; }
@@ -1022,12 +898,8 @@ async function runQueue(){
       const t0 = performance.now();
       const raw = await engine.run(photo.file, onProgress);
       const t1 = performance.now();
-      if (!raw.matte && engine.matteFailed && !matteWarned){
-        matteWarned = true;
-        showToast('Arms & hands helper isn’t available right now (internet needed once). Photos still work, but check the arms.', 5000);
-      }
       setProgress(base + span * 0.9, `${label} · cleaning up edges…`);
-      const cut = await cleanupCutout(raw, photo.file);
+      const cut = await cleanupCutout(raw);
       const t2 = performance.now();
       const bgIdx = activeBgIndex;
       const transform = { scale: 1, dx: 0, dy: 0 };
@@ -1041,7 +913,7 @@ async function runQueue(){
       results.unshift(r);
       persistResult(r);
       const t3 = performance.now();
-      console.debug('[bgswap] photo timings (ms)', { ai: Math.round(t1 - t0), cleanup: Math.round(t2 - t1), saveAndComposite: Math.round(t3 - t2), name: photo.name, armsRestoredPx: cut.restored, helper: !!raw.matte });
+      console.debug('[bgswap] photo timings (ms)', { ai: Math.round(t1 - t0), cleanup: Math.round(t2 - t1), saveAndComposite: Math.round(t3 - t2), name: photo.name });
       consecutiveFailures = 0;
     } catch (err){
       console.error(err);
@@ -1080,196 +952,14 @@ async function runQueue(){
 }
 
 // ===================================================================================
-//  Second opinion: bring back arms and hands the main AI dropped
-// ===================================================================================
-// The main AI answers "what is the main object?", and sometimes decides that a person's forearms and hands
-// aren't part of it -- especially where they run off the bottom of the photo. The small second AI (MODNet) is
-// trained on portraits and is much better at "where is the whole person". Wherever it is sure there's a person
-// and the main AI says there isn't, and that area is big, solid, low on the body and hanging from it like an arm
-// (not, say, the head of someone standing behind), we add it back.
-// Everywhere else the edges stay exactly as the main AI drew them: this only ever ADDS large missing parts.
-const RESCUE_BLOCK = 4;            // the two AIs are compared on a 4x smaller picture: only big areas matter
-const RESCUE_MIN_BLOCKS = 200;     // smaller than roughly 50x50 px: ignore
-const RESCUE_MAX_SHARE = 0.25;     // an addition bigger than a quarter of the person means something is off
-const RESCUE_MIN_AGREEMENT = 0.7;  // ...and so does disagreeing about most of the picture
-const RESCUE_MIN_DEPTH = 0.3;      // arms are low on the body: nothing is added above this share of its height...
-const RESCUE_MIN_HANG = 8;         // ...and it must hang from the body (a sleeve right above it), not sit beside the head
-const smoothstep = (edge0, edge1, v) => {
-  const t = Math.max(0, Math.min(1, (v - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-};
-
-// One step of growing (grow = true) or shrinking a 0/1 mask by one pixel in every direction.
-function morph3(src, w, h, grow){
-  const edge = grow ? 0 : 1;      // beyond the picture's border: "empty" when growing, "full" when shrinking
-  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++){
-    const row = y * w;
-    for (let x = 0; x < w; x++){
-      const a = x > 0 ? src[row + x - 1] : edge, b = src[row + x], c = x < w - 1 ? src[row + x + 1] : edge;
-      tmp[row + x] = grow ? (a | b | c) : (a & b & c);
-    }
-  }
-  for (let y = 0; y < h; y++){
-    for (let x = 0; x < w; x++){
-      const a = y > 0 ? tmp[(y - 1) * w + x] : edge, b = tmp[y * w + x], c = y < h - 1 ? tmp[(y + 1) * w + x] : edge;
-      out[y * w + x] = grow ? (a | b | c) : (a & b & c);
-    }
-  }
-  return out;
-}
-
-async function readPhotoPixels(file, w, h){
-  const bmp = await createImageBitmap(file);
-  try {
-    const c = document.createElement('canvas');
-    c.width = w; c.height = h;
-    const x = c.getContext('2d', { willReadFrequently: true });
-    x.drawImage(bmp, 0, 0, w, h);
-    return x.getImageData(0, 0, w, h).data;
-  } finally { bmp.close(); }
-}
-
-// `data` is the cut-out's RGBA (changed in place). Returns how many pixels were added back.
-async function restoreMissingParts(data, W, H, matte, photoFile){
-  const K = RESCUE_BLOCK;
-  const mw = matte.w, mh = matte.h, md = matte.data;
-  if (Math.abs(Math.log((mw / mh) / (W / H))) > 0.1) return 0;   // not the same picture shape: don't risk it
-  const lw = Math.ceil(W / K), lh = Math.ceil(H / K), ln = lw * lh;
-
-  // The second AI's answer at any point of the photo (its picture is smaller, so smooth it up).
-  const sampleMatte = (x, y) => {
-    const fx = Math.max(0, Math.min(mw - 1, (x + 0.5) * mw / W - 0.5));
-    const fy = Math.max(0, Math.min(mh - 1, (y + 0.5) * mh / H - 0.5));
-    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(mw - 1, x0 + 1), y1 = Math.min(mh - 1, y0 + 1);
-    const tx = fx - x0, ty = fy - y0;
-    return ((md[y0 * mw + x0] * (1 - tx) + md[y0 * mw + x1] * tx) * (1 - ty) +
-            (md[y1 * mw + x0] * (1 - tx) + md[y1 * mw + x1] * tx) * ty) / 255;
-  };
-
-  // Both answers on the small grid (0 = background, 1 = person).
-  const first = new Float32Array(ln), second = new Float32Array(ln);
-  for (let by = 0; by < lh; by++){
-    const yEnd = Math.min(H, (by + 1) * K);
-    for (let bx = 0; bx < lw; bx++){
-      const xEnd = Math.min(W, (bx + 1) * K);
-      let sum = 0, count = 0;
-      for (let y = by * K; y < yEnd; y++){
-        for (let x = bx * K, o = (y * W + bx * K) * 4 + 3; x < xEnd; x++, o += 4){ sum += data[o]; count++; }
-      }
-      first[by * lw + bx] = sum / (count * 255);
-      second[by * lw + bx] = sampleMatte(bx * K + K / 2, by * K + K / 2);
-    }
-  }
-
-  let area = 0, both = 0, either = 0, bodyLeft = lw, bodyRight = -1, bodyTop = lh, bodyBottom = -1;
-  const body = new Uint8Array(ln), missing = new Uint8Array(ln);
-  for (let i = 0; i < ln; i++){
-    const a = first[i] > 0.5, b = second[i] > 0.5;
-    if (a){
-      area++;
-      const x = i % lw, y = (i / lw) | 0;
-      if (x < bodyLeft) bodyLeft = x;
-      if (x > bodyRight) bodyRight = x;
-      if (y < bodyTop) bodyTop = y;
-      if (y > bodyBottom) bodyBottom = y;
-    }
-    if (a && b) both++;
-    if (a || b) either++;
-    body[i] = first[i] > 0.8 ? 1 : 0;
-    missing[i] = (second[i] > 0.8 && first[i] < 0.7) ? 1 : 0;   // the second AI is sure, the main AI isn't
-  }
-  if (!area || both / either < RESCUE_MIN_AGREEMENT) return 0;
-
-  // Keep only big areas: shrink the mask (thin slivers along edges vanish), then grow what's left back
-  // inside the original shape.
-  let core = missing;
-  for (let i = 0; i < 2; i++) core = morph3(core, lw, lh, false);
-  for (let i = 0; i < 5; i++){
-    const grown = morph3(core, lw, lh, true);
-    for (let j = 0; j < ln; j++) grown[j] &= missing[j];
-    core = grown;
-  }
-
-  // Which of those areas are attached to the body and sensible? (An arm hangs from the shoulder, beside the body.)
-  let nearBody = body;
-  for (let i = 0; i < 2; i++) nearBody = morph3(nearBody, lw, lh, true);
-  const sidePad = Math.ceil(lw * 0.03);
-  const lowestAllowed = bodyTop + RESCUE_MIN_DEPTH * (bodyBottom - bodyTop);
-  const keep = new Uint8Array(ln), seen = new Uint8Array(ln), stack = new Int32Array(ln);
-  let kept = 0;
-  for (let s = 0; s < ln; s++){
-    if (!core[s] || seen[s]) continue;
-    const members = [];
-    let top = 0, attached = false, left = lw, right = -1, highest = lh, hanging = 0;
-    stack[top++] = s; seen[s] = 1;
-    while (top > 0){
-      const p = stack[--top];
-      members.push(p);
-      const x = p % lw, y = (p / lw) | 0;
-      if (nearBody[p]) attached = true;
-      if (x < left) left = x;
-      if (x > right) right = x;
-      if (y < highest) highest = y;
-      // on the area's top edge, with body right above it: it hangs from something (a sleeve)
-      if (y >= 3 && !core[p - lw] && (body[p - lw] || body[p - 2 * lw] || body[p - 3 * lw])) hanging++;
-      if (x > 0 && core[p - 1] && !seen[p - 1]){ seen[p - 1] = 1; stack[top++] = p - 1; }
-      if (x < lw - 1 && core[p + 1] && !seen[p + 1]){ seen[p + 1] = 1; stack[top++] = p + 1; }
-      if (p >= lw && core[p - lw] && !seen[p - lw]){ seen[p - lw] = 1; stack[top++] = p - lw; }
-      if (p < ln - lw && core[p + lw] && !seen[p + lw]){ seen[p + lw] = 1; stack[top++] = p + lw; }
-    }
-    if (members.length >= RESCUE_MIN_BLOCKS && attached && members.length <= RESCUE_MAX_SHARE * area &&
-        left >= bodyLeft - sidePad && right <= bodyRight + sidePad &&
-        highest >= lowestAllowed && hanging >= RESCUE_MIN_HANG){
-      for (const p of members) keep[p] = 1;
-      kept += members.length;
-    }
-  }
-  if (!kept) return 0;
-
-  // Add them back, slightly grown so the second AI's soft edge is included; the edge itself is tightened.
-  const zone = morph3(keep, lw, lh, true);
-  let zx0 = lw, zy0 = lh, zx1 = -1, zy1 = -1;
-  for (let i = 0; i < ln; i++){
-    if (!zone[i]) continue;
-    const x = i % lw, y = (i / lw) | 0;
-    if (x < zx0) zx0 = x; if (x > zx1) zx1 = x; if (y < zy0) zy0 = y; if (y > zy1) zy1 = y;
-  }
-  const px0 = Math.max(0, (zx0 - 1) * K), px1 = Math.min(W, (zx1 + 2) * K);
-  const py0 = Math.max(0, (zy0 - 1) * K), py1 = Math.min(H, (zy1 + 2) * K);
-  const photo = await readPhotoPixels(photoFile, W, H);    // the cut-out has no colour where the main AI saw nothing
-  const clamp = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
-  let added = 0;
-  for (let y = py0; y < py1; y++){
-    const fy = (y + 0.5) / K - 0.5, gy = Math.floor(fy), ty = fy - gy;
-    const r0 = clamp(gy, lh - 1) * lw, r1 = clamp(gy + 1, lh - 1) * lw;
-    for (let x = px0; x < px1; x++){
-      const fx = (x + 0.5) / K - 0.5, gx = Math.floor(fx), tx = fx - gx;
-      const c0 = clamp(gx, lw - 1), c1 = clamp(gx + 1, lw - 1);
-      const weight = (zone[r0 + c0] * (1 - tx) + zone[r0 + c1] * tx) * (1 - ty) +
-                     (zone[r1 + c0] * (1 - tx) + zone[r1 + c1] * tx) * ty;
-      if (weight <= 0) continue;
-      const alpha = Math.round(255 * smoothstep(0.3, 0.8, sampleMatte(x, y)) * weight);
-      const o = (y * W + x) * 4;
-      if (alpha > data[o + 3]){
-        data[o] = photo[o]; data[o + 1] = photo[o + 1]; data[o + 2] = photo[o + 2]; data[o + 3] = alpha;
-        added++;
-      }
-    }
-  }
-  return added;
-}
-
-// ===================================================================================
-//  Cut-out clean-up (missing arms, stray blobs, colour fringes)
+//  Cut-out clean-up (stray blobs + colour fringes)
 // ===================================================================================
 // 1. The model sometimes leaves small disconnected specks of "foreground" where the background was:
 //    find connected regions of the alpha mask and erase everything except the main subject.
-// 2. Bring back big parts of the person the main AI dropped (see restoreMissingParts above).
-// 3. Semi-transparent edge pixels still carry colour from the OLD background (a light halo once the
+// 2. Semi-transparent edge pixels still carry colour from the OLD background (a light halo once the
 //    person sits on a dark background). Replace their colour with the colour of the nearby solid pixels.
-async function cleanupCutout(raw, photoFile){
-  const img = await createImageBitmap(raw.blob);
+async function cleanupCutout(blob){
+  const img = await createImageBitmap(blob);
   const w = img.width, h = img.height;
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
@@ -1317,17 +1007,9 @@ async function cleanupCutout(raw, photoFile){
     }
   }
 
-  // After the stray specks are gone (so they can't confuse it), and before the colour fix (so the restored
-  // arms get clean edges too).
-  let restored = 0;
-  if (raw.matte){
-    try { restored = await restoreMissingParts(data, w, h, raw.matte, photoFile); }
-    catch (err){ console.warn('[bgswap] skipped the arm check', err); }
-  }
-
   decontaminateEdges(data, w, h);
   ctx.putImageData(imageData, 0, 0);
-  return { canvas, w, h, restored };
+  return { canvas, w, h };
 }
 
 function decontaminateEdges(data, w, h){
@@ -2031,21 +1713,11 @@ function describeSpeed(){
   }
   return 'standard — close and reopen the app once to unlock multi-core';
 }
-function describeHelper(saved){
-  if (engine.matteFailed){
-    const why = /fetch|network|stall|unauthorized|not found|404|load|import/i.test(engine.matteNote || '')
-      ? 'couldn’t download it — internet needed once' : 'couldn’t start on this phone';
-    return `not working (${why}) — photos still work, but arms may be missed`;
-  }
-  if (engine.matteWorked || saved) return 'on';
-  return 'downloads once on your next photo (~30 MB)';
-}
 async function refreshAboutLine(){
-  const [saved, helperSaved] = await Promise.all([engineIsSaved(), matteIsSaved()]);
+  const saved = await engineIsSaved();
   $('aboutLine').textContent =
     `BG Swap ${APP_VERSION} · Speed: ${describeSpeed()} · AI engine: ` +
-    (saved ? 'saved on this phone (works offline)' : 'not downloaded yet (downloads once on your first photo, ~190 MB)') +
-    ` · Arms & hands helper: ${describeHelper(helperSaved)}`;
+    (saved ? 'saved on this phone (works offline)' : 'not downloaded yet (downloads once on your first photo, ~190 MB)');
 }
 
 // ===================================================================================
