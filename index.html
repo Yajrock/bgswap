@@ -49,6 +49,10 @@
   .bg-slot .check{position:absolute;top:6px;right:6px;width:22px;height:22px;border-radius:50%;
     background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;}
   .about{font-size:11px;color:var(--muted);line-height:1.6;margin:12px 0 0;word-break:break-word;}
+  .activity{margin-top:12px;font-size:12px;color:var(--muted);}
+  .activity summary{cursor:pointer;padding:4px 0;}
+  .activity pre{white-space:pre-wrap;word-break:break-word;font:11px/1.5 ui-monospace,Menlo,Consolas,monospace;
+    background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px;margin:8px 0;max-height:240px;overflow:auto;}
 
   /* Photo picker */
   .drop{border:2px dashed var(--border);border-radius:var(--radius);padding:28px 16px;text-align:center;color:var(--muted);}
@@ -171,6 +175,12 @@
       </div>
       <p class="hint">These stay saved on this device. Set them once — every photo you process gets composited onto whichever one you pick below.</p>
       <p class="about" id="aboutLine"></p>
+      <button class="btn btn-ghost btn-sm" id="resetSpeedBtn" type="button" style="display:none;margin-top:10px;">⚡ Try full speed again</button>
+      <details class="activity" id="activityBox">
+        <summary>Recent activity (for troubleshooting)</summary>
+        <pre id="activityLog"></pre>
+        <button class="btn btn-ghost btn-sm" id="copyActivityBtn" type="button">Copy to share</button>
+      </details>
     </div>
     <input type="file" id="bgFileInput" accept="image/*" />
   </section>
@@ -297,16 +307,27 @@
 // ===================================================================================
 //  Constants
 // ===================================================================================
-const APP_VERSION = '2026.10.28';
+const APP_VERSION = '2026.12.02';
 const ENGINE_LIB_URL = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
 const ENGINE_RESOURCES_URL = 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/resources.json';
 const ENGINE_MODEL = 'isnet';                  // full-precision model: best cut-out quality
 const ENGINE_CACHE = 'bgswap-engine-imgly-1.7.0'; // must match sw.js
-const ENGINE_IDLE_MS = 120000;                 // free the AI's memory after 2 idle minutes
+// Second, small AI (MODNet, ~26 MB) that finds the whole person incl. arms and hands. See restoreMissingParts().
+const MATTE_LIB_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
+const MATTE_MODEL = 'Xenova/modnet';
+const MATTE_MODEL_URL = 'https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx';
+const MATTE_SIZE = 512;                        // the size this model is trained for (larger measured worse)
+const ENGINE_IDLE_MS = 6 * 60000;              // free the AI's memory after 6 idle minutes...
+const HIDDEN_IDLE_MS = 60000;                  // ...or 1 minute once you've switched to another app
+const HELPER_IDLE_MS = 45000;                  // the small arms & hands helper is handed back sooner
+const HELPER_PARALLEL_MIN_CORES = 8;           // with this many cores the helper runs alongside the main AI
+const CUTOUT_SILENCE_MS = 120000;              // no sign of life from the main AI for this long = it's stuck
+const MATTE_SILENCE_MS = 60000;                // ...and for the helper
 const MAX_PHOTO_DIM = 1600;                    // input photos are scaled down to this (long side)
 const MAX_THREADS = 4;                         // measured sweet spot: more threads is not faster
 const UNDO_STEPS = 5;                          // erase undo history (each step is a full-size snapshot)
-const SESSION_MAX_AGE_MS = 24 * 3600 * 1000;   // restore results from the last 24 hours
+const SESSION_MAX_AGE_MS = 24 * 3600 * 1000;   // restore results from the last 24 hours...
+const RESTORE_SAVED_MAX = 10;                  // ...every unsaved one, but only the newest few you've already saved
 const ENHANCE_KEYS = ['Brightness', 'Contrast', 'Clarity', 'Sharpness', 'Temperature'];
 
 // ===================================================================================
@@ -406,11 +427,16 @@ const eraseTools = $('eraseTools');
 const enhanceTools = $('enhanceTools');
 
 // ===================================================================================
-//  AI engine (runs in a background worker so the screen never freezes)
+//  AI engine (runs in background workers so the screen never freezes)
 // ===================================================================================
+// Two workers: one runs the main AI (the cut-out), the other the small "arms & hands" helper. Keeping them apart
+// means the helper's memory goes back to the phone as soon as it isn't needed, and a problem in one can't take
+// the other down.
+//
 // This function's source is sent to a Web Worker. It must not use anything from the page.
 function engineWorkerMain(config){
   let libPromise = null;
+  let matteModelPromise = null;
   const loadLib = (threads) => {
     if (!libPromise){
       if (threads > 0){
@@ -420,62 +446,290 @@ function engineWorkerMain(config){
     }
     return libPromise;
   };
-  self.onmessage = async (e) => {
-    const { id, file, model, threads } = e.data;
+
+  // The optional second AI. Any problem here is reported back as a note and never fails the photo.
+  const loadMatteModel = (threads, onProgress) => {
+    if (!matteModelPromise){
+      matteModelPromise = import(config.matteLib).then(async (tf) => {
+        tf.env.allowLocalModels = false;
+        tf.env.useBrowserCache = false;               // the app's service worker already keeps these files
+        if (threads > 0) tf.env.backends.onnx.wasm.numThreads = threads;
+        const model = await tf.AutoModel.from_pretrained(config.matteModel, { dtype: 'fp32', progress_callback: onProgress });
+        return { tf, model };
+      });
+      matteModelPromise.catch(() => { matteModelPromise = null; });
+    }
+    return matteModelPromise;
+  };
+
+  async function ensureMatteModel(threads, report){
+    // On a bad connection the download can stall. This AI is optional, so give up instead of holding up the batch.
+    const stall = { last: Date.now() };
+    const onModelProgress = (p) => {
+      stall.last = Date.now();
+      if (p && p.status === 'progress' && /\.onnx$/.test(p.file || '')){
+        report('matte-download', p.loaded, p.total);
+        // Once the model is down, the engine files and start-up that follow aren't reported: allow them more time.
+        if (p.total && p.loaded >= p.total) stall.last = Date.now() + 120000;
+      }
+    };
+    const loading = loadMatteModel(threads, onModelProgress);
+    return new Promise((resolve, reject) => {
+      const timer = setInterval(() => {
+        if (Date.now() - stall.last > 25000){ clearInterval(timer); reject(new Error('download stalled')); }
+      }, 2000);
+      loading.then((v) => { clearInterval(timer); resolve(v); }, (err) => { clearInterval(timer); reject(err); });
+    });
+  }
+
+  async function runMatte(file, threads, report){
+    const { tf, model } = await ensureMatteModel(threads, report);
+    report('matte-run', 0, 1);
+    const bmp = await createImageBitmap(file);
+    const scale = config.matteSize / Math.min(bmp.width, bmp.height);
+    const w = Math.max(32, Math.round(bmp.width * scale / 32) * 32);     // the model wants multiples of 32
+    const h = Math.max(32, Math.round(bmp.height * scale / 32) * 32);
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, w, h);
+    bmp.close();
+    const px = ctx.getImageData(0, 0, w, h).data, n = w * h;
+    const input = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++){
+      input[i] = px[i * 4] / 127.5 - 1;
+      input[n + i] = px[i * 4 + 1] / 127.5 - 1;
+      input[2 * n + i] = px[i * 4 + 2] / 127.5 - 1;
+    }
+    const out = await model({ input: new tf.Tensor('float32', input, [1, 3, h, w]) });
+    const raw = out.output.data, alpha = new Uint8Array(n);
+    for (let i = 0; i < n; i++) alpha[i] = Math.max(0, Math.min(255, Math.round(raw[i] * 255)));
+    return { w, h, data: alpha };
+  }
+
+  async function handle(e){
+    const { id, kind, file, model, threads } = e;
+    const report = (key, current, total) => self.postMessage({ id, type: 'progress', key, current, total });
+    if (kind === 'warm'){
+      // Get ready ahead of time (load the AI) so the first photo doesn't have to wait for it.
+      try {
+        if (config.role === 'matte') await ensureMatteModel(threads, report);
+        else { const lib = await loadLib(threads); await lib.preload({ model }); }
+        self.postMessage({ id, type: 'warm' });
+      } catch (err) {
+        if (config.role !== 'matte') libPromise = null;
+        self.postMessage({ id, type: 'warm-failed', message: String((err && err.message) || err) });
+      }
+      return;
+    }
+    if (kind === 'matte'){
+      try {
+        const matte = await runMatte(file, threads, report);
+        self.postMessage({ id, type: 'matte', matte }, [matte.data.buffer]);
+      } catch (err) {
+        self.postMessage({ id, type: 'matte-failed', message: String((err && err.message) || err) });
+      }
+      return;
+    }
     try {
       const lib = await loadLib(threads);
-      const blob = await lib.removeBackground(file, {
-        model,
-        output: { format: 'image/png' },
-        progress: (key, current, total) => self.postMessage({ id, type: 'progress', key, current, total })
-      });
+      const blob = await lib.removeBackground(file, { model, output: { format: 'image/png' }, progress: report });
       self.postMessage({ id, type: 'done', blob });
     } catch (err) {
       libPromise = null; // allow a clean retry (e.g. once the connection is back)
       self.postMessage({ id, type: 'error', message: String((err && err.message) || err) });
     }
+  }
+
+  // One job at a time, in the order they arrive (a warm-up in progress finishes before the first photo starts).
+  let chain = Promise.resolve();
+  self.onmessage = (e) => {
+    chain = chain.then(() => handle(e.data)).catch((err) => {
+      // Anything unexpected: say so right away rather than leaving the page waiting.
+      self.postMessage({ id: e.data.id, type: 'error', message: String((err && err.message) || err) });
+    });
   };
   self.postMessage({ type: 'ready', isolated: self.crossOriginIsolated === true, cores: self.navigator.hardwareConcurrency || 0 });
 }
 
-function createEngineWorker(){
-  const source = `(${engineWorkerMain.toString()})(${JSON.stringify({ lib: ENGINE_LIB_URL })});`;
+function createEngineWorker(role){
+  const config = { role, lib: ENGINE_LIB_URL, matteLib: MATTE_LIB_URL, matteModel: MATTE_MODEL, matteSize: MATTE_SIZE };
+  const source = `(${engineWorkerMain.toString()})(${JSON.stringify(config)});`;
   const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
   const worker = new Worker(url, { type: 'module' });
   worker.blobUrl = url;
   return worker;
 }
 
-function readThreadSetting(){
-  try { return localStorage.getItem('bgswap_threads') === '1' ? 1 : MAX_THREADS; } catch { return MAX_THREADS; }
+// -----------------------------------------------------------------------------------
+//  Activity log: what happened recently, kept on this phone so a problem can be diagnosed (see ⚙️)
+// -----------------------------------------------------------------------------------
+const ACTIVITY_KEY = 'bgswap_activity';
+let activity = [];
+try { activity = JSON.parse(localStorage.getItem(ACTIVITY_KEY) || '[]'); if (!Array.isArray(activity)) activity = []; } catch { activity = []; }
+function logEvent(text){
+  activity.push({ t: Date.now(), m: String(text).slice(0, 260) });
+  if (activity.length > 60) activity = activity.slice(-60);
+  try { localStorage.setItem(ACTIVITY_KEY, JSON.stringify(activity)); } catch {}
+}
+const shortName = (name) => { const n = String(name || 'photo'); return n.length > 22 ? n.slice(0, 10) + '…' + n.slice(-10) : n; };
+function activityText(limit = 25){
+  const fmt = (t) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return activity.slice(-limit).map((a) => `${fmt(a.t)}  ${a.m}`).join('\n') || 'Nothing yet.';
 }
 
+// -----------------------------------------------------------------------------------
+//  Speed levels. If the phone struggles (runs low on memory, or the AI gets stuck), the app steps down for a
+//  while -- never for good -- and tries full speed again later.
+// -----------------------------------------------------------------------------------
+const LEVELS = [
+  { threads: MAX_THREADS, helper: true,  label: 'full speed' },
+  { threads: 2,           helper: false, label: 'careful mode' },
+  { threads: 1,           helper: false, label: 'minimal mode' }
+];
+const LEVEL_KEY = 'bgswap_level';
+const INFLIGHT_KEY = 'bgswap_inflight';
+const holdMs = (strikes) => Math.min(2 * 3600 * 1000, 15 * 60 * 1000 * Math.pow(2, strikes));   // 15 min, 30, 60, then 2 h
+
 const engine = {
-  worker: null,
+  workers: { cutout: null, matte: null },
   jobs: new Map(),
   nextJob: 1,
-  idleTimer: null,
+  idleTimers: { cutout: null, matte: null },
+  idleDeadline: { cutout: 0, matte: 0 },     // when each worker will be released (0 = not waiting to be released)
   workerBroken: false,          // Web Workers unavailable here -> run on the main thread instead
-  maxThreads: readThreadSetting(),
   mainLib: null,
+  warmed: { cutout: false, matte: false },
 
+  level: 0,                     // index into LEVELS
+  levelSince: 0,                // when the level last changed
+  strikes: 0,                   // failed attempts to climb back up: each one doubles the wait for the next try
+  probing: false,               // we just stepped back up and are testing it
+  levelNote: null,              // why we're not at full speed (shown in the ⚙️ panel)
+
+  matteFailed: false,           // the optional second AI didn't work: skip it until the next batch
+  matteNote: null,              // why (shown in the ⚙️ panel)
+  matteWorked: false,           // it has worked at least once this session
+  lastRunParallel: false,
+
+  cores(){ return navigator.hardwareConcurrency || 4; },
   wantedThreads(){
     if (!window.crossOriginIsolated) return 0;  // without isolation the browser allows one thread anyway
-    return Math.max(1, Math.min(this.maxThreads, navigator.hardwareConcurrency || 4));
+    return Math.max(1, Math.min(LEVELS[this.level].threads, this.cores()));
+  },
+  helperWanted(){ return LEVELS[this.level].helper && !this.workerBroken && !this.matteFailed; },
+  // With enough cores the helper may run at the same time as the main AI instead of after it. Whether that is
+  // really quicker depends on the phone, so the first few photos try it both ways and the quicker way is kept.
+  tune: { parallel: [], sequential: [], choice: null },
+  helperParallel(){
+    if (!this.helperWanted() || !window.crossOriginIsolated || this.cores() < HELPER_PARALLEL_MIN_CORES) return false;
+    return this.preferParallel();
+  },
+  preferParallel(){
+    const t = this.tune;
+    if (t.choice) return t.choice === 'parallel';
+    if (t.parallel.length < 3) return true;
+    if (t.sequential.length < 2) return false;
+    const median = (list) => list.slice().sort((a, b) => a - b)[Math.floor(list.length / 2)];
+    t.choice = median(t.parallel) <= median(t.sequential) * 1.03 ? 'parallel' : 'sequential';
+    logEvent(`The helper will run ${t.choice === 'parallel' ? 'alongside' : 'after'} the main AI (quicker on this phone)`);
+    return t.choice === 'parallel';
+  },
+  recordTiming(parallel, ms){
+    const t = this.tune;
+    if (!t.choice) (parallel ? t.parallel : t.sequential).push(ms);
+  },
+  // The helper keeps the same two threads whichever way it runs, so the two ways are compared fairly.
+  helperThreads(){ return window.crossOriginIsolated && this.cores() >= HELPER_PARALLEL_MIN_CORES ? 2 : this.wantedThreads(); },
+
+  // ---- levels --------------------------------------------------------------------
+  loadLevel(){
+    try { localStorage.removeItem('bgswap_threads'); } catch {}   // the old "stay on one core forever" setting: gone for good
+    try {
+      const s = JSON.parse(localStorage.getItem(LEVEL_KEY) || 'null');
+      if (s && s.level > 0 && Date.now() - s.since < 24 * 3600 * 1000){
+        this.level = Math.min(s.level, LEVELS.length - 1);
+        this.levelSince = s.since;
+        this.strikes = s.strikes || 0;
+        this.levelNote = s.note || null;
+      } else if (s) localStorage.removeItem(LEVEL_KEY);
+    } catch {}
+  },
+  saveLevel(){
+    try {
+      if (this.level === 0 && !this.strikes) localStorage.removeItem(LEVEL_KEY);
+      else localStorage.setItem(LEVEL_KEY, JSON.stringify({ level: this.level, since: this.levelSince, strikes: this.strikes, note: this.levelNote }));
+    } catch {}
+  },
+  degrade(why){
+    if (this.probing){ this.strikes = Math.min(this.strikes + 1, 3); this.probing = false; }
+    this.level = Math.min(this.level + 1, LEVELS.length - 1);
+    this.levelSince = Date.now();
+    this.levelNote = why;
+    this.dropWorker('cutout');
+    this.dropWorker('matte');
+    this.saveLevel();
+    logEvent(`Switched to ${LEVELS[this.level].label}: ${why}`);
+  },
+  resetLevel(){
+    this.level = 0; this.strikes = 0; this.probing = false; this.levelNote = null; this.levelSince = 0;
+    this.matteFailed = false;
+    try { localStorage.removeItem(LEVEL_KEY); } catch {}
+    logEvent('Back to full speed (you asked for it)');
+  },
+  // Called at the start of every batch.
+  beginBatch(){
+    this.matteFailed = false;      // every batch gives the arms & hands helper a fresh try
+    if (this.level > 0 && Date.now() - this.levelSince >= holdMs(this.strikes)){
+      this.level--;
+      this.probing = true;
+      this.levelSince = Date.now();
+      this.saveLevel();
+      logEvent(`Trying ${LEVELS[this.level].label} again`);
+    }
+  },
+  noteSuccess(){
+    if (!this.probing) return;
+    this.probing = false;            // the step back up worked
+    if (this.level === 0){ this.strikes = 0; this.levelNote = null; logEvent('Full speed works again'); }
+    this.saveLevel();
+  },
+  // Written while the AI is working (loading ahead of time, or on a photo) and removed when it's done. The warm-up
+  // and a photo can overlap, so this counts how many are busy.
+  inflight: 0,
+  markInflight(){
+    this.inflight++;
+    try { localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ t: Date.now(), level: this.level })); } catch {}
+  },
+  clearInflight(force){
+    this.inflight = force ? 0 : Math.max(0, this.inflight - 1);
+    if (!this.inflight){ try { localStorage.removeItem(INFLIGHT_KEY); } catch {} }
+  },
+  // If the phone killed the app in the middle of a photo, the marker is still there next time.
+  detectUncleanExit(){
+    let marker = null;
+    try { marker = JSON.parse(localStorage.getItem(INFLIGHT_KEY) || 'null'); localStorage.removeItem(INFLIGHT_KEY); } catch {}
+    if (!marker || Date.now() - marker.t > 30 * 60 * 1000) return false;
+    logEvent('The phone stopped BG Swap while it was working on a photo');
+    this.degrade('the phone stopped the app while it was working (probably low memory)');
+    return true;
   },
 
-  ensureWorker(){
-    if (this.worker) return this.worker;
-    const w = createEngineWorker();
+  // ---- workers -------------------------------------------------------------------
+  ensureWorker(role){
+    if (this.workers[role]) return this.workers[role];
+    const w = createEngineWorker(role);
+    w.role = role;
     w.onmessage = (e) => this.handleMessage(w, e.data);
     w.onerror = (e) => {
       if (e.preventDefault) e.preventDefault();
-      const err = new Error(e.message || 'The AI worker could not start');
+      const err = new Error(e.message || 'The AI worker stopped unexpectedly');
       err.workerStartFailure = !w.ready;
-      this.failJobs(err);
-      this.dropWorker();
+      err.crashed = true;
+      this.failJobs(err, role);
+      this.dropWorker(role);
     };
-    this.worker = w;
+    this.workers[role] = w;
     return w;
   },
 
@@ -483,47 +737,125 @@ const engine = {
     if (m.type === 'ready'){ w.ready = true; URL.revokeObjectURL(w.blobUrl); return; }
     const job = this.jobs.get(m.id);
     if (!job) return;
-    if (m.type === 'progress'){ if (job.onProgress) job.onProgress(m.key, m.current, m.total); return; }
+    this.armWatchdog(job);                                   // a sign of life
+    if (m.type === 'progress'){ if (job.onProgress) job.onProgress(m.key, m.current, m.total, job.role); return; }
     this.jobs.delete(m.id);
+    clearTimeout(job.timer);
     if (m.type === 'done'){
-      this.scheduleIdle();
+      this.scheduleIdle(job.role);
       job.resolve(m.blob);
+    } else if (m.type === 'matte' || m.type === 'matte-failed'){
+      // The second AI is optional: its failure is just a note, and the worker stays.
+      this.scheduleIdle(job.role);
+      job.resolve({ matte: m.matte || null, note: m.message || null });
+    } else if (m.type === 'warm' || m.type === 'warm-failed'){
+      this.scheduleIdle(job.role);
+      job.resolve({ failed: m.type === 'warm-failed', note: m.message || null });
     } else {
       // A failed job leaves the worker in an unknown state, and a failed engine download stays remembered in
       // its module cache -- so discard it; the next attempt starts a fresh worker (e.g. once you're back online).
-      if (!this.jobs.size) this.dropWorker();
+      this.dropWorker(job.role);
       job.reject(new Error(m.message));
     }
   },
 
-  failJobs(err){
-    for (const job of this.jobs.values()) job.reject(err);
-    this.jobs.clear();
+  // If the worker says nothing for a long time it's stuck: restart it instead of waiting forever.
+  armWatchdog(job){
+    clearTimeout(job.timer);
+    job.timer = setTimeout(() => this.onSilence(job), job.silenceMs);
+  },
+  onSilence(job){
+    if (!this.jobs.has(job.id)) return;
+    if (document.hidden){ this.armWatchdog(job); return; }   // a phone in your pocket pauses things: don't count that
+    this.jobs.delete(job.id);
+    const err = new Error('The AI stopped responding');
+    err.silence = true;
+    this.dropWorker(job.role);
+    job.reject(err);
   },
 
-  dropWorker(){
-    clearTimeout(this.idleTimer);
-    if (!this.worker) return;
-    try { this.worker.terminate(); } catch {}
-    try { URL.revokeObjectURL(this.worker.blobUrl); } catch {}
-    this.worker = null;
+  failJobs(err, role){
+    for (const [id, job] of this.jobs){
+      if (role && job.role !== role) continue;
+      clearTimeout(job.timer);
+      this.jobs.delete(id);
+      job.reject(err);
+    }
   },
 
-  scheduleIdle(){
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => { if (!this.jobs.size) this.dropWorker(); }, ENGINE_IDLE_MS);
+  hasJobs(role){
+    for (const job of this.jobs.values()) if (job.role === role) return true;
+    return false;
   },
 
-  runInWorker(file, onProgress){
-    clearTimeout(this.idleTimer);
+  dropWorker(role){
+    clearTimeout(this.idleTimers[role]);
+    this.idleDeadline[role] = 0;
+    this.warmed[role] = false;
+    const w = this.workers[role];
+    if (!w) return;
+    this.workers[role] = null;
+    try { w.terminate(); } catch {}
+    try { URL.revokeObjectURL(w.blobUrl); } catch {}
+    this.failJobs(new Error('The AI was restarted'), role);
+  },
+
+  // Frees the AI's memory when it hasn't been needed for a while: sooner for the small helper, and sooner
+  // once you've switched to another app (a phone is quicker to close a hidden app that's holding a lot of memory).
+  scheduleIdle(role){
+    if (!this.workers[role]) return;
+    const ms = role === 'matte' ? HELPER_IDLE_MS : (document.hidden ? HIDDEN_IDLE_MS : ENGINE_IDLE_MS);
+    this.setIdleDeadline(role, Date.now() + ms);
+  },
+  setIdleDeadline(role, deadline){
+    clearTimeout(this.idleTimers[role]);
+    this.idleDeadline[role] = deadline;
+    this.idleTimers[role] = setTimeout(() => { if (!this.hasJobs(role)) this.dropWorker(role); }, Math.max(0, deadline - Date.now()));
+  },
+  // Leaving the app only ever shortens the wait; coming back never extends it.
+  onVisibilityChange(){
+    if (!document.hidden) return;
+    for (const role of ['cutout', 'matte']){
+      if (this.workers[role] && !this.hasJobs(role) && this.idleDeadline[role]){
+        this.setIdleDeadline(role, Math.min(this.idleDeadline[role], Date.now() + HIDDEN_IDLE_MS));
+      }
+    }
+  },
+
+  send(role, payload, onProgress, silenceMs){
     return new Promise((resolve, reject) => {
       let worker;
-      try { worker = this.ensureWorker(); }
+      try { worker = this.ensureWorker(role); }
       catch (err){ err.workerStartFailure = true; reject(err); return; }
+      clearTimeout(this.idleTimers[role]);
+      this.idleDeadline[role] = 0;
       const id = this.nextJob++;
-      this.jobs.set(id, { resolve, reject, onProgress });
-      worker.postMessage({ id, file, model: ENGINE_MODEL, threads: this.wantedThreads() });
+      const job = { id, role, resolve, reject, onProgress, silenceMs, timer: null };
+      this.jobs.set(id, job);
+      this.armWatchdog(job);
+      worker.postMessage({ id, ...payload });
     });
+  },
+
+  // Loads the AI ahead of time (only when it's already saved on the phone, so this never starts a big download).
+  async warmUp(){
+    if (this.workerBroken) return;
+    let marked = false;
+    try {
+      const jobs = [];
+      if (!this.warmed.cutout && !this.hasJobs('cutout') && await engineIsSaved()){
+        this.warmed.cutout = true;
+        jobs.push(this.send('cutout', { kind: 'warm', model: ENGINE_MODEL, threads: this.wantedThreads() }, null, CUTOUT_SILENCE_MS));
+      }
+      const lowMemory = navigator.deviceMemory && navigator.deviceMemory <= 3;     // loading the helper early isn't worth the risk
+      if (this.helperWanted() && !lowMemory && !this.warmed.matte && !this.hasJobs('matte') && await matteIsSaved()){
+        this.warmed.matte = true;
+        jobs.push(this.send('matte', { kind: 'warm', threads: this.helperThreads() }, null, MATTE_SILENCE_MS));
+      }
+      if (jobs.length){ this.markInflight(); marked = true; }
+      await Promise.all(jobs.map((p) => p.catch(() => {})));
+    } catch {}
+    if (marked) this.clearInflight();
   },
 
   async runOnMainThread(file, onProgress){
@@ -533,35 +865,99 @@ const engine = {
     return lib.removeBackground(file, { model: ENGINE_MODEL, output: { format: 'image/png' }, progress: onProgress });
   },
 
+  runCutout(file, onProgress){
+    if (this.workerBroken) return this.runOnMainThread(file, onProgress);
+    return this.send('cutout', { kind: 'cutout', file, model: ENGINE_MODEL, threads: this.wantedThreads() }, onProgress, CUTOUT_SILENCE_MS);
+  },
+
+  // Asks the second AI where the whole person is. Never throws: on any problem the photo simply goes ahead
+  // with the main AI's result alone.
+  async runMatte(file, onProgress){
+    if (!this.helperWanted()) return null;
+    try {
+      const res = await this.send('matte', { kind: 'matte', file, threads: this.helperThreads() }, onProgress, MATTE_SILENCE_MS);
+      if (res.matte){ this.matteWorked = true; this.matteNote = null; return res.matte; }
+      this.matteFailed = true;
+      this.matteNote = res.note || 'unknown problem';
+    } catch (err){
+      this.matteFailed = true;
+      this.matteNote = String((err && err.message) || err);
+    }
+    logEvent(`Arms & hands helper unavailable: ${this.matteNote}`);
+    return null;
+  },
+
+  // One go at a photo at the current level.
+  async attempt(file, onProgress){
+    const parallel = this.helperParallel();
+    this.lastRunParallel = parallel;
+    const mattePromise = parallel ? this.runMatte(file, onProgress) : null;      // starts now, at the same time
+    let blob;
+    try { blob = await this.runCutout(file, onProgress); }
+    catch (err){ if (mattePromise) await mattePromise; throw err; }
+    if (mattePromise && onProgress) onProgress('matte-wait', 0, 1, 'matte');     // only the helper is left to wait for
+    const matte = mattePromise ? await mattePromise : await this.runMatte(file, onProgress);
+    return { blob, matte };
+  },
+
+  // What kind of trouble was it?
+  classify(err){
+    const msg = String((err && err.message) || err);
+    if (err && (err.silence || err.crashed)) return 'resource';
+    if (/memory|thread|shared|allocate|WebAssembly|wasm|abort|RangeError|restarted/i.test(msg)) return 'resource';
+    if (/fetch|network|offline|failed to load|import|Load failed/i.test(msg)) return 'network';
+    return 'other';
+  },
+
+  // The cut-out from the main AI, plus (when it's available) the second AI's view of where the person is.
+  // If the phone is struggling, step down a level and go again -- for this photo and the next few.
   async run(file, onProgress){
-    if (!this.workerBroken){
-      try { return await this.runInWorker(file, onProgress); }
-      catch (err){
-        if (err.workerStartFailure){
-          this.workerBroken = true;                     // fall through to the main-thread path below
-        } else if (this.wantedThreads() > 1 && /memory|thread|shared|allocate|WebAssembly|wasm|abort|RangeError/i.test(err.message)){
-          // Multi-core failed on this device: retry once on a single core and remember it if that works.
-          this.dropWorker();
-          const previous = this.maxThreads;
-          this.maxThreads = 1;
-          try {
-            const blob = await this.runInWorker(file, onProgress);
-            try { localStorage.setItem('bgswap_threads', '1'); } catch {}
-            return blob;
-          } catch (err2){ this.maxThreads = previous; throw err2; }
+    let retriedSameLevel = false;
+    for (;;){
+      this.markInflight();
+      try {
+        const result = await this.attempt(file, onProgress);
+        this.clearInflight();
+        this.noteSuccess();
+        result.level = this.level;
+        return result;
+      } catch (err){
+        this.clearInflight();
+        if (err && err.workerStartFailure){
+          // Workers don't work here at all: do it on the main thread (slower, and the screen stays busy).
+          this.workerBroken = true;
+          logEvent('Background workers unavailable: using basic mode');
+          return { blob: await this.runOnMainThread(file, onProgress), matte: null, level: this.level };
+        }
+        const kind = this.classify(err);
+        logEvent(`Photo problem (${kind}): ${String((err && err.message) || err).slice(0, 140)}`);
+        if (kind === 'network') throw err;
+        if (kind === 'resource'){
+          if (this.level >= LEVELS.length - 1) throw err;
+          this.degrade(err && err.silence ? 'the AI got stuck' : 'the phone ran low on memory');
+          if (this.onDegrade) this.onDegrade();
         } else {
-          throw err;
+          if (retriedSameLevel) throw err;
+          retriedSameLevel = true;
+          this.dropWorker('cutout');
+          this.dropWorker('matte');
         }
       }
     }
-    return this.runOnMainThread(file, onProgress);
   }
 };
+engine.loadLevel();
 
 async function engineIsSaved(){
   try {
     if (!('caches' in window)) return false;
     return !!(await (await caches.open(ENGINE_CACHE)).match(ENGINE_RESOURCES_URL));
+  } catch { return false; }
+}
+async function matteIsSaved(){
+  try {
+    if (!('caches' in window)) return false;
+    return !!(await (await caches.open(ENGINE_CACHE)).match(MATTE_MODEL_URL));
   } catch { return false; }
 }
 
@@ -573,12 +969,18 @@ function openDb(){
   if (!dbPromise){
     dbPromise = new Promise((resolve, reject) => {
       if (!('indexedDB' in window)){ reject(new Error('no IndexedDB')); return; }
-      const req = indexedDB.open('bgswap', 1);
+      const req = indexedDB.open('bgswap', 2);
       req.onupgradeneeded = () => {
-        req.result.createObjectStore('meta', { keyPath: 'id' });
-        req.result.createObjectStore('cutouts');
+        const db = req.result;
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('cutouts')) db.createObjectStore('cutouts');
+        if (!db.objectStoreNames.contains('pending')) db.createObjectStore('pending', { keyPath: 'id' });
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); dbPromise = null; };   // let a newer copy of the app upgrade the database
+        resolve(db);
+      };
       req.onerror = () => reject(req.error);
     });
   }
@@ -613,22 +1015,58 @@ function forgetAllResults(){
   }).catch(() => {});
 }
 
+// Photos you've added but not processed yet are kept too, so if the phone closes the app mid-batch nothing is lost.
+function persistPending(p){
+  idb('pending', 'readwrite', (tx) => tx.objectStore('pending').put({
+    id: p.id, name: p.name, thumbUrl: p.thumbUrl, file: p.file, createdAt: p.createdAt || Date.now()
+  })).catch(() => {});
+}
+function forgetPending(id){
+  idb('pending', 'readwrite', (tx) => tx.objectStore('pending').delete(id)).catch(() => {});
+}
+async function restorePending(){
+  let rows;
+  try { rows = await idb('pending', 'readonly', (tx) => tx.objectStore('pending').getAll()); } catch { return 0; }
+  if (!rows || !rows.length) return 0;
+  const cutoff = Date.now() - SESSION_MAX_AGE_MS;
+  const stale = rows.filter((row) => row.createdAt < cutoff || !row.file);
+  if (stale.length) idb('pending', 'readwrite', (tx) => { for (const row of stale) tx.objectStore('pending').delete(row.id); }).catch(() => {});
+  const have = new Set(pendingPhotos.map((q) => q.id));
+  const fresh = rows.filter((row) => row.createdAt >= cutoff && row.file && !have.has(row.id)).sort((a, b) => a.createdAt - b.createdAt);
+  for (const row of fresh) pendingPhotos.push({ id: row.id, file: row.file, name: row.name, thumbUrl: row.thumbUrl, createdAt: row.createdAt });
+  if (fresh.length){
+    renderThumbs();
+    updateRunButton();
+    showToast(`Picked up ${fresh.length} photo${fresh.length === 1 ? '' : 's'} that weren’t finished — tap the button to continue`, 4500);
+    logEvent(`Picked up ${fresh.length} unfinished photo${fresh.length === 1 ? '' : 's'} from last time`);
+    engine.warmUp();
+  }
+  return fresh.length;
+}
+
 async function restoreSession(){
   let rows;
   try { rows = await idb('meta', 'readonly', (tx) => tx.objectStore('meta').getAll()); } catch { return; }
   if (!rows || !rows.length) return;
 
+  // Results you've already saved or shared are safe in your gallery. Bring back every unsaved one but only the
+  // newest few saved ones, so the app starts quickly however busy the day has been.
   const cutoff = Date.now() - SESSION_MAX_AGE_MS;
   const stale = rows.filter((row) => row.createdAt < cutoff);
+  const fresh = [];
+  let savedKept = 0;
+  for (const row of rows.filter((r) => r.createdAt >= cutoff).sort((a, b) => b.createdAt - a.createdAt)){   // newest first
+    if (!(row.saved || row.shared)) fresh.push(row);
+    else if (savedKept < RESTORE_SAVED_MAX){ fresh.push(row); savedKept++; }
+    else stale.push(row);
+  }
   if (stale.length){
     idb(['meta', 'cutouts'], 'readwrite', (tx) => {
       for (const row of stale){ tx.objectStore('meta').delete(row.id); tx.objectStore('cutouts').delete(row.id); }
     }).catch(() => {});
   }
-  // Newest first, appended to the end, so the list stays newest-first even if the user has already
-  // started processing new photos while this runs.
-  const fresh = rows.filter((row) => row.createdAt >= cutoff).sort((a, b) => b.createdAt - a.createdAt);
-
+  // Appended to the end, so the list stays newest-first even if the user has already started
+  // processing new photos while this runs.
   let restored = 0;
   for (const row of fresh){
     try {
@@ -645,9 +1083,10 @@ async function restoreSession(){
         saved: !!row.saved, shared: !!row.shared, createdAt: row.createdAt
       });
       restored++;
-      renderResults();
+      if (restored <= 4 || restored % 6 === 0) renderResults();   // not after every photo: that gets slower and slower
     } catch (err){ console.warn('Could not restore a photo', err); }
   }
+  renderResults();
   if (restored) showToast(`Restored ${restored} photo${restored === 1 ? '' : 's'} from your last session`, 3000);
 }
 
@@ -768,9 +1207,12 @@ photoFileInput.addEventListener('change', async (e) => {
   for (const rawFile of files){
     try {
       const prepared = await preparePhoto(rawFile);
-      pendingPhotos.push({ id: newId(), file: prepared.file, name: rawFile.name || 'photo.jpg', thumbUrl: prepared.thumbUrl });
+      const photo = { id: newId(), file: prepared.file, name: rawFile.name || 'photo.jpg', thumbUrl: prepared.thumbUrl, createdAt: Date.now() };
+      pendingPhotos.push(photo);
+      persistPending(photo);
       renderThumbs();
       updateRunButton();
+      if (!processing) engine.warmUp();     // you're about to process these: get the AI ready while you pick a background
     } catch { unreadable++; }
   }
   if (unreadable) showToast(`Couldn't read ${unreadable} photo${unreadable === 1 ? '' : 's'} — skipped`, 3000);
@@ -823,6 +1265,7 @@ function renderThumbs(){
     x.textContent = '✕';
     x.addEventListener('click', () => {
       pendingPhotos = pendingPhotos.filter((q) => q.id !== p.id);
+      forgetPending(p.id);
       renderThumbs();
       updateRunButton();
     });
@@ -859,13 +1302,59 @@ function setProgress(fraction, text){
   if (text) progressText.textContent = text;
 }
 
+// Keeps the screen on while a batch is running, so the phone doesn't dim, lock and slow everything down.
+let wakeLock = null;
+async function keepScreenOn(on){
+  try {
+    if (on){
+      if ('wakeLock' in navigator && !wakeLock){
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+    } else if (wakeLock){
+      const lock = wakeLock;
+      wakeLock = null;
+      await lock.release();
+    }
+  } catch { wakeLock = null; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && processing) keepScreenOn(true);   // the phone releases it whenever you leave the app
+  engine.onVisibilityChange();
+});
+
 async function runQueue(){
   if (processing || !backgrounds[activeBgIndex] || !pendingPhotos.length) return;
   processing = true;
   stopRequested = false;
   progressWrap.classList.add('show');
   updateRunButton();
+  keepScreenOn(true);
+  let outcome;
+  try {
+    outcome = await processPending();
+  } catch (err){
+    console.error(err);
+    logEvent(`The batch stopped unexpectedly: ${String((err && err.message) || err).slice(0, 140)}`);
+    outcome = { finalText: 'Stopped unexpectedly — your photos are still in the queue.', keepMs: 6000 };
+  } finally {
+    processing = false;
+    keepScreenOn(false);
+  }
+  renderThumbs();
+  updateRunButton();
+  refreshAboutLine();
+  stopRequested = false;
+  setProgress(1, outcome.finalText);
+  setTimeout(() => { if (!processing){ progressWrap.classList.remove('show'); progressBar.style.width = '0%'; } }, outcome.keepMs);
+}
+
+async function processPending(){
   const saved = await engineIsSaved();
+  const matteSaved = await matteIsSaved();
+  engine.beginBatch();             // gives the arms & hands helper (and full speed, if we'd stepped down) a fresh try
+  engine.onDegrade = () => showToast('The phone ran low on memory, so BG Swap switched to careful mode for a while. Your photos keep going.', 5000);
+  let matteWarned = false;
 
   let done = 0, consecutiveFailures = 0;
   const failed = [];
@@ -880,8 +1369,20 @@ async function runQueue(){
     setProgress(base, `${label} · starting…`);
 
     const fetchParts = {};
+    let waitingForHelper = false;
     const onProgress = (key, current, size) => {
-      if (String(key).startsWith('fetch')){
+      if (key === 'matte-download'){
+        if (engine.lastRunParallel && !waitingForHelper) return;     // the main AI's progress is the one to show
+        const pct = size ? Math.round((current / size) * 100) : 0;
+        setProgress(base + span * 0.88, matteSaved ? `${label} · loading the arms & hands helper…`
+                                                   : `${label} · downloading the arms & hands helper (one time, ~30 MB)… ${pct}%`);
+      } else if (key === 'matte-wait'){
+        waitingForHelper = true;
+        setProgress(base + span * 0.88, `${label} · checking arms & hands…`);
+      } else if (key === 'matte-run'){
+        if (engine.lastRunParallel) return;
+        setProgress(base + span * 0.88, `${label} · checking arms & hands…`);
+      } else if (String(key).startsWith('fetch')){
         fetchParts[key] = { current, size };
         let c = 0, s = 0;
         for (const k in fetchParts){ c += fetchParts[k].current; s += fetchParts[k].size; }
@@ -898,8 +1399,12 @@ async function runQueue(){
       const t0 = performance.now();
       const raw = await engine.run(photo.file, onProgress);
       const t1 = performance.now();
+      if (!raw.matte && engine.matteFailed && !matteWarned && LEVELS[raw.level].helper){
+        matteWarned = true;
+        showToast('Arms & hands helper isn’t available right now (internet needed once). Photos still work, but check the arms.', 5000);
+      }
       setProgress(base + span * 0.9, `${label} · cleaning up edges…`);
-      const cut = await cleanupCutout(raw);
+      const cut = await cleanupCutout(raw, photo.file);
       const t2 = performance.now();
       const bgIdx = activeBgIndex;
       const transform = { scale: 1, dx: 0, dy: 0 };
@@ -912,14 +1417,20 @@ async function runQueue(){
       };
       results.unshift(r);
       persistResult(r);
+      forgetPending(photo.id);
+      if (raw.level === 0 && raw.matte) engine.recordTiming(engine.lastRunParallel, t1 - t0);
       const t3 = performance.now();
-      console.debug('[bgswap] photo timings (ms)', { ai: Math.round(t1 - t0), cleanup: Math.round(t2 - t1), saveAndComposite: Math.round(t3 - t2), name: photo.name });
+      const secs = (ms) => (ms / 1000).toFixed(1);
+      console.debug('[bgswap] photo timings (ms)', { ai: Math.round(t1 - t0), cleanup: Math.round(t2 - t1), saveAndComposite: Math.round(t3 - t2), name: photo.name, armsRestoredPx: cut.restored, helper: !!raw.matte, level: raw.level, parallel: engine.lastRunParallel });
+      logEvent(`${shortName(photo.name)}: done in ${secs(t3 - t0)} s (AI ${secs(t1 - t0)}, cleanup ${secs(t2 - t1)}) · ${LEVELS[raw.level].label}` +
+               `${raw.matte ? '' : ', no helper'}${cut.restored ? ', arms added back' : ''}${cut.usedHelperCutout ? ', helper cut-out used' : ''}`);
       consecutiveFailures = 0;
     } catch (err){
       console.error(err);
       lastError = err;
       failed.push(photo);
       consecutiveFailures++;
+      logEvent(`${shortName(photo.name)}: could not be processed — ${String((err && err.message) || err).slice(0, 160)}`);
       showToast(`Couldn't process ${photo.name}`, 2500);
       if (consecutiveFailures >= 2) break;   // something systemic (e.g. offline): stop instead of failing every photo
     }
@@ -928,10 +1439,6 @@ async function runQueue(){
   }
 
   if (failed.length) pendingPhotos = failed.concat(pendingPhotos); // failed photos go back in the queue to retry
-  processing = false;
-  renderThumbs();
-  updateRunButton();
-  refreshAboutLine();
 
   let finalText = 'Done!', keepMs = 900;
   if (consecutiveFailures >= 2){
@@ -946,20 +1453,229 @@ async function runQueue(){
     finalText = `Done — ${failed.length} photo${failed.length === 1 ? '' : 's'} couldn’t be processed (back in your queue).`;
     keepMs = 4000;
   }
-  stopRequested = false;
-  setProgress(1, finalText);
-  setTimeout(() => { if (!processing){ progressWrap.classList.remove('show'); progressBar.style.width = '0%'; } }, keepMs);
+  return { finalText, keepMs };
 }
 
 // ===================================================================================
-//  Cut-out clean-up (stray blobs + colour fringes)
+//  Second opinion: bring back arms and hands the main AI dropped
+// ===================================================================================
+// The main AI answers "what is the main object?", and sometimes decides that a person's forearms and hands
+// aren't part of it -- especially where they run off the bottom of the photo. The small second AI (MODNet) is
+// trained on portraits and is much better at "where is the whole person". Wherever it is sure there's a person
+// and the main AI says there isn't, and that area is big, solid, low on the body and hanging from it like an arm
+// (not, say, the head of someone standing behind), we add it back.
+// Everywhere else the edges stay exactly as the main AI drew them: this only ever ADDS large missing parts.
+const RESCUE_BLOCK = 4;            // the two AIs are compared on a 4x smaller picture: only big areas matter
+const RESCUE_MIN_BLOCKS = 200;     // smaller than roughly 50x50 px: ignore
+const RESCUE_MAX_SHARE = 0.25;     // an addition bigger than a quarter of the person means something is off
+const RESCUE_MIN_AGREEMENT = 0.7;  // ...and so does disagreeing about most of the picture
+const RESCUE_MIN_DEPTH = 0.3;      // arms are low on the body: nothing is added above this share of its height...
+const RESCUE_MIN_HANG = 8;         // ...and it must hang from the body (a sleeve right above it), not sit beside the head
+const HELPER_FALLBACK_MAIN_MAX = 0.04;   // the main AI's cut-out is practically empty (under 4% of the photo)...
+const HELPER_FALLBACK_MIN = 0.12;        // ...while the helper found a person filling at least 12% of it
+const smoothstep = (edge0, edge1, v) => {
+  const t = Math.max(0, Math.min(1, (v - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+};
+
+// One step of growing (grow = true) or shrinking a 0/1 mask by one pixel in every direction.
+function morph3(src, w, h, grow){
+  const edge = grow ? 0 : 1;      // beyond the picture's border: "empty" when growing, "full" when shrinking
+  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++){
+    const row = y * w;
+    for (let x = 0; x < w; x++){
+      const a = x > 0 ? src[row + x - 1] : edge, b = src[row + x], c = x < w - 1 ? src[row + x + 1] : edge;
+      tmp[row + x] = grow ? (a | b | c) : (a & b & c);
+    }
+  }
+  for (let y = 0; y < h; y++){
+    for (let x = 0; x < w; x++){
+      const a = y > 0 ? tmp[(y - 1) * w + x] : edge, b = tmp[y * w + x], c = y < h - 1 ? tmp[(y + 1) * w + x] : edge;
+      out[y * w + x] = grow ? (a | b | c) : (a & b & c);
+    }
+  }
+  return out;
+}
+
+async function readPhotoPixels(file, w, h){
+  const bmp = await createImageBitmap(file);
+  try {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(bmp, 0, 0, w, h);
+    return x.getImageData(0, 0, w, h).data;
+  } finally { bmp.close(); }
+}
+
+// The second AI's answer (0 = background, 1 = person) at any point of the photo. Its picture is smaller than the
+// photo, so this smooths it up. Returns null if it isn't the same picture shape (then it can't be trusted).
+function matteSampler(matte, W, H){
+  const mw = matte.w, mh = matte.h, md = matte.data;
+  if (Math.abs(Math.log((mw / mh) / (W / H))) > 0.1) return null;
+  return (x, y) => {
+    const fx = Math.max(0, Math.min(mw - 1, (x + 0.5) * mw / W - 0.5));
+    const fy = Math.max(0, Math.min(mh - 1, (y + 0.5) * mh / H - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(mw - 1, x0 + 1), y1 = Math.min(mh - 1, y0 + 1);
+    const tx = fx - x0, ty = fy - y0;
+    return ((md[y0 * mw + x0] * (1 - tx) + md[y0 * mw + x1] * tx) * (1 - ty) +
+            (md[y1 * mw + x0] * (1 - tx) + md[y1 * mw + x1] * tx) * ty) / 255;
+  };
+}
+
+// The main AI occasionally finds (almost) nothing. If the helper clearly found a person, use the helper's cut-out
+// rather than handing back an empty picture. `data` is the cut-out's RGBA (changed in place).
+async function useHelperCutoutIfMainFailed(data, W, H, matte, photoFile){
+  const n = W * H;
+  let mainArea = 0;
+  for (let i = 3; i < n * 4; i += 4) if (data[i] > 128) mainArea++;
+  if (mainArea >= n * HELPER_FALLBACK_MAIN_MAX) return false;
+  let helperArea = 0;
+  for (let i = 0; i < matte.data.length; i++) if (matte.data[i] > 128) helperArea++;
+  if (helperArea < matte.data.length * HELPER_FALLBACK_MIN) return false;
+  const sample = matteSampler(matte, W, H);
+  if (!sample) return false;
+  const photo = await readPhotoPixels(photoFile, W, H);
+  for (let y = 0, o = 0; y < H; y++){
+    for (let x = 0; x < W; x++, o += 4){
+      data[o] = photo[o]; data[o + 1] = photo[o + 1]; data[o + 2] = photo[o + 2];
+      data[o + 3] = Math.round(255 * smoothstep(0.3, 0.8, sample(x, y)));
+    }
+  }
+  return true;
+}
+
+// `data` is the cut-out's RGBA (changed in place). Returns how many pixels were added back.
+async function restoreMissingParts(data, W, H, matte, photoFile){
+  const K = RESCUE_BLOCK;
+  const sampleMatte = matteSampler(matte, W, H);
+  if (!sampleMatte) return 0;                                   // not the same picture shape: don't risk it
+  const lw = Math.ceil(W / K), lh = Math.ceil(H / K), ln = lw * lh;
+
+  // Both answers on the small grid (0 = background, 1 = person).
+  const first = new Float32Array(ln), second = new Float32Array(ln);
+  for (let by = 0; by < lh; by++){
+    const yEnd = Math.min(H, (by + 1) * K);
+    for (let bx = 0; bx < lw; bx++){
+      const xEnd = Math.min(W, (bx + 1) * K);
+      let sum = 0, count = 0;
+      for (let y = by * K; y < yEnd; y++){
+        for (let x = bx * K, o = (y * W + bx * K) * 4 + 3; x < xEnd; x++, o += 4){ sum += data[o]; count++; }
+      }
+      first[by * lw + bx] = sum / (count * 255);
+      second[by * lw + bx] = sampleMatte(bx * K + K / 2, by * K + K / 2);
+    }
+  }
+
+  let area = 0, both = 0, either = 0, bodyLeft = lw, bodyRight = -1, bodyTop = lh, bodyBottom = -1;
+  const body = new Uint8Array(ln), missing = new Uint8Array(ln);
+  for (let i = 0; i < ln; i++){
+    const a = first[i] > 0.5, b = second[i] > 0.5;
+    if (a){
+      area++;
+      const x = i % lw, y = (i / lw) | 0;
+      if (x < bodyLeft) bodyLeft = x;
+      if (x > bodyRight) bodyRight = x;
+      if (y < bodyTop) bodyTop = y;
+      if (y > bodyBottom) bodyBottom = y;
+    }
+    if (a && b) both++;
+    if (a || b) either++;
+    body[i] = first[i] > 0.8 ? 1 : 0;
+    missing[i] = (second[i] > 0.8 && first[i] < 0.7) ? 1 : 0;   // the second AI is sure, the main AI isn't
+  }
+  if (!area || both / either < RESCUE_MIN_AGREEMENT) return 0;
+
+  // Keep only big areas: shrink the mask (thin slivers along edges vanish), then grow what's left back
+  // inside the original shape.
+  let core = missing;
+  for (let i = 0; i < 2; i++) core = morph3(core, lw, lh, false);
+  for (let i = 0; i < 5; i++){
+    const grown = morph3(core, lw, lh, true);
+    for (let j = 0; j < ln; j++) grown[j] &= missing[j];
+    core = grown;
+  }
+
+  // Which of those areas are attached to the body and sensible? (An arm hangs from the shoulder, beside the body.)
+  let nearBody = body;
+  for (let i = 0; i < 2; i++) nearBody = morph3(nearBody, lw, lh, true);
+  const sidePad = Math.ceil(lw * 0.03);
+  const lowestAllowed = bodyTop + RESCUE_MIN_DEPTH * (bodyBottom - bodyTop);
+  const keep = new Uint8Array(ln), seen = new Uint8Array(ln), stack = new Int32Array(ln);
+  let kept = 0;
+  for (let s = 0; s < ln; s++){
+    if (!core[s] || seen[s]) continue;
+    const members = [];
+    let top = 0, attached = false, left = lw, right = -1, highest = lh, hanging = 0;
+    stack[top++] = s; seen[s] = 1;
+    while (top > 0){
+      const p = stack[--top];
+      members.push(p);
+      const x = p % lw, y = (p / lw) | 0;
+      if (nearBody[p]) attached = true;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < highest) highest = y;
+      // on the area's top edge, with body right above it: it hangs from something (a sleeve)
+      if (y >= 3 && !core[p - lw] && (body[p - lw] || body[p - 2 * lw] || body[p - 3 * lw])) hanging++;
+      if (x > 0 && core[p - 1] && !seen[p - 1]){ seen[p - 1] = 1; stack[top++] = p - 1; }
+      if (x < lw - 1 && core[p + 1] && !seen[p + 1]){ seen[p + 1] = 1; stack[top++] = p + 1; }
+      if (p >= lw && core[p - lw] && !seen[p - lw]){ seen[p - lw] = 1; stack[top++] = p - lw; }
+      if (p < ln - lw && core[p + lw] && !seen[p + lw]){ seen[p + lw] = 1; stack[top++] = p + lw; }
+    }
+    if (members.length >= RESCUE_MIN_BLOCKS && attached && members.length <= RESCUE_MAX_SHARE * area &&
+        left >= bodyLeft - sidePad && right <= bodyRight + sidePad &&
+        highest >= lowestAllowed && hanging >= RESCUE_MIN_HANG){
+      for (const p of members) keep[p] = 1;
+      kept += members.length;
+    }
+  }
+  if (!kept) return 0;
+
+  // Add them back, slightly grown so the second AI's soft edge is included; the edge itself is tightened.
+  const zone = morph3(keep, lw, lh, true);
+  let zx0 = lw, zy0 = lh, zx1 = -1, zy1 = -1;
+  for (let i = 0; i < ln; i++){
+    if (!zone[i]) continue;
+    const x = i % lw, y = (i / lw) | 0;
+    if (x < zx0) zx0 = x; if (x > zx1) zx1 = x; if (y < zy0) zy0 = y; if (y > zy1) zy1 = y;
+  }
+  const px0 = Math.max(0, (zx0 - 1) * K), px1 = Math.min(W, (zx1 + 2) * K);
+  const py0 = Math.max(0, (zy0 - 1) * K), py1 = Math.min(H, (zy1 + 2) * K);
+  const photo = await readPhotoPixels(photoFile, W, H);    // the cut-out has no colour where the main AI saw nothing
+  const clamp = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
+  let added = 0;
+  for (let y = py0; y < py1; y++){
+    const fy = (y + 0.5) / K - 0.5, gy = Math.floor(fy), ty = fy - gy;
+    const r0 = clamp(gy, lh - 1) * lw, r1 = clamp(gy + 1, lh - 1) * lw;
+    for (let x = px0; x < px1; x++){
+      const fx = (x + 0.5) / K - 0.5, gx = Math.floor(fx), tx = fx - gx;
+      const c0 = clamp(gx, lw - 1), c1 = clamp(gx + 1, lw - 1);
+      const weight = (zone[r0 + c0] * (1 - tx) + zone[r0 + c1] * tx) * (1 - ty) +
+                     (zone[r1 + c0] * (1 - tx) + zone[r1 + c1] * tx) * ty;
+      if (weight <= 0) continue;
+      const alpha = Math.round(255 * smoothstep(0.3, 0.8, sampleMatte(x, y)) * weight);
+      const o = (y * W + x) * 4;
+      if (alpha > data[o + 3]){
+        data[o] = photo[o]; data[o + 1] = photo[o + 1]; data[o + 2] = photo[o + 2]; data[o + 3] = alpha;
+        added++;
+      }
+    }
+  }
+  return added;
+}
+
+// ===================================================================================
+//  Cut-out clean-up (missing arms, stray blobs, colour fringes)
 // ===================================================================================
 // 1. The model sometimes leaves small disconnected specks of "foreground" where the background was:
 //    find connected regions of the alpha mask and erase everything except the main subject.
-// 2. Semi-transparent edge pixels still carry colour from the OLD background (a light halo once the
+// 2. Bring back big parts of the person the main AI dropped (see restoreMissingParts above).
+// 3. Semi-transparent edge pixels still carry colour from the OLD background (a light halo once the
 //    person sits on a dark background). Replace their colour with the colour of the nearby solid pixels.
-async function cleanupCutout(blob){
-  const img = await createImageBitmap(blob);
+async function cleanupCutout(raw, photoFile){
+  const img = await createImageBitmap(raw.blob);
   const w = img.width, h = img.height;
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
@@ -969,6 +1685,12 @@ async function cleanupCutout(blob){
   const imageData = ctx.getImageData(0, 0, w, h);
   const data = imageData.data;
   const n = w * h;
+
+  let usedHelperCutout = false;
+  if (raw.matte){
+    try { usedHelperCutout = await useHelperCutoutIfMainFailed(data, w, h, raw.matte, photoFile); }
+    catch (err){ console.warn('[bgswap] helper cut-out fallback skipped', err); }
+  }
 
   const ALPHA_THRESH = 20;
   const isFg = new Uint8Array(n);
@@ -1007,9 +1729,17 @@ async function cleanupCutout(blob){
     }
   }
 
+  // After the stray specks are gone (so they can't confuse it), and before the colour fix (so the restored
+  // arms get clean edges too).
+  let restored = 0;
+  if (raw.matte){
+    try { restored = await restoreMissingParts(data, w, h, raw.matte, photoFile); }
+    catch (err){ console.warn('[bgswap] skipped the arm check', err); }
+  }
+
   decontaminateEdges(data, w, h);
   ctx.putImageData(imageData, 0, 0);
-  return { canvas, w, h };
+  return { canvas, w, h, restored, usedHelperCutout };
 }
 
 function decontaminateEdges(data, w, h){
@@ -1708,17 +2438,53 @@ $('adjustDone').addEventListener('click', async () => {
 function describeSpeed(){
   if (engine.workerBroken) return 'basic mode';
   if (window.crossOriginIsolated){
+    if (engine.level > 0) return `${LEVELS[engine.level].label} — ${engine.levelNote || 'the phone had trouble'}. Full speed is tried again automatically`;
     const t = engine.wantedThreads();
-    return t > 1 ? `multi-core (${t} threads)` : 'single-core (multi-core didn’t work on this device)';
+    return t > 1 ? `multi-core (${t} threads)` : 'single-core';
   }
   return 'standard — close and reopen the app once to unlock multi-core';
 }
+function describeHelper(saved){
+  if (!LEVELS[engine.level].helper) return 'paused for now (saves memory while in careful mode)';
+  if (engine.matteFailed){
+    const why = /fetch|network|stall|unauthorized|not found|404|load|import/i.test(engine.matteNote || '')
+      ? 'couldn’t download it — internet needed once' : 'couldn’t start on this phone';
+    return `not working (${why}) — photos still work, but arms may be missed`;
+  }
+  if (engine.matteWorked || saved) return 'on';
+  return 'downloads once on your next photo (~30 MB)';
+}
 async function refreshAboutLine(){
-  const saved = await engineIsSaved();
+  const [saved, helperSaved] = await Promise.all([engineIsSaved(), matteIsSaved()]);
   $('aboutLine').textContent =
     `BG Swap ${APP_VERSION} · Speed: ${describeSpeed()} · AI engine: ` +
-    (saved ? 'saved on this phone (works offline)' : 'not downloaded yet (downloads once on your first photo, ~190 MB)');
+    (saved ? 'saved on this phone (works offline)' : 'not downloaded yet (downloads once on your first photo, ~190 MB)') +
+    ` · Arms & hands helper: ${describeHelper(helperSaved)}`;
+  $('resetSpeedBtn').style.display = engine.level > 0 ? '' : 'none';
+  $('activityLog').textContent = activityText();
 }
+
+$('resetSpeedBtn').addEventListener('click', () => {
+  engine.resetLevel();
+  refreshAboutLine();
+  showToast('Back to full speed ⚡');
+});
+$('activityBox').addEventListener('toggle', () => { if ($('activityBox').open) $('activityLog').textContent = activityText(); });
+$('copyActivityBtn').addEventListener('click', async () => {
+  const header = `BG Swap ${APP_VERSION} · ${describeSpeed()} · cores ${navigator.hardwareConcurrency || '?'} · ` +
+                 `memory ${navigator.deviceMemory || '?'} GB · ${navigator.userAgent}`;
+  const text = `${header}
+${activityText(60)}`;
+  try { await navigator.clipboard.writeText(text); showToast('Copied — paste it into a message to share'); }
+  catch {
+    const box = document.createElement('textarea');
+    box.value = text;
+    document.body.appendChild(box);
+    box.select();
+    try { document.execCommand('copy'); showToast('Copied — paste it into a message to share'); } catch { showToast('Couldn’t copy — take a screenshot instead'); }
+    box.remove();
+  }
+});
 
 // ===================================================================================
 //  Start-up
@@ -1750,8 +2516,13 @@ renderBgPicker();
 renderThumbs();
 renderResults();
 if (!backgrounds[0] && !backgrounds[1]) bgPanel.classList.add('open');
+if (engine.detectUncleanExit()){
+  showToast('Your phone stopped BG Swap while it was working (probably low memory). It switched to careful mode for a while — your photos are safe.', 7000);
+}
 refreshAboutLine();
 restoreSession();
+restorePending();
+window.addEventListener('pagehide', () => engine.clearInflight(true));   // a normal close isn't a crash
 window.addEventListener('load', initServiceWorker);
 </script>
 </body>
